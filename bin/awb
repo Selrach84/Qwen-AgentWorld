@@ -1,0 +1,15 @@
+#!/bin/sh
+# awb — AgentWorldBench evaluation CLI (the qwen-agentworld fork).
+# Provider keys/tokens are resolved inside eval/providers.py from the env first, then
+# ~/.hermes/.env and ~/.dsh/.credentials.yaml, so no exports are needed here.
+set -eu
+SELF="$0"
+while [ -L "$SELF" ]; do
+  LINK="$(readlink "$SELF")"
+  case "$LINK" in
+    /*) SELF="$LINK" ;;
+    *) SELF="$(dirname "$SELF")/$LINK" ;;
+  esac
+done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+exec env -u PYTHONPATH "$REPO/.venv/bin/python" "$REPO/eval/eval.py" "$@"
