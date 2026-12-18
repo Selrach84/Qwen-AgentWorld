@@ -270,6 +270,72 @@ python eval.py score --predictions ./results/judged.jsonl
 
 The judge prompts used for scoring are located in `prompts/{domain}/judge_system_prompt.txt`. The world model system prompts in `prompts/{domain}/system_prompt.txt` are provided as **reference templates**; during evaluation, the system prompt from each sample's `system_str` field is used instead.
 
+### Run with other LLMs (provider presets)
+
+`eval.py` works with **any OpenAI-compatible endpoint** — a provider preset names the base URL,
+the API-key env var and a default model, so no URLs are needed on the command line:
+
+| `--provider` | base URL | API-key env var | default model |
+|---|---|---|---|
+| `vllm` / `sglang` | `http://localhost:8000/v1` | — | `Qwen/Qwen-AgentWorld-35B-A3B` |
+| `ollama` | `http://localhost:11434/v1` | `OLLAMA_API_KEY` | (required) |
+| `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | `deepseek-chat` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | (required) |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `gpt-4.1` |
+| `kimi` | `https://api.moonshot.ai/v1` | `KIMI_API_KEY` | (required) |
+| `minimax` | `https://api.minimax.io/v1` | `MINIMAX_API_KEY` | (required) |
+| `custom` | (pass `--base-url`) | `OPENAI_API_KEY` | (required) |
+
+```bash
+cd eval
+
+# Local Ollama (e.g. qwen3.5:4b, glm4:9b)
+python eval.py infer --data-dir ../AgentWorldBench --provider ollama --model qwen3.5:4b \
+    --domain terminal --limit 3 --max-tokens 1024 --output-dir ./results-ollama
+
+# DeepSeek (the API key is read from DEEPSEEK_API_KEY)
+export DEEPSEEK_API_KEY=...
+python eval.py infer --data-dir ../AgentWorldBench --provider deepseek --model deepseek-chat \
+    --output-dir ./results-deepseek --workers 4
+
+# Any other OpenAI-compatible server
+python eval.py infer --data-dir ../AgentWorldBench \
+    --provider custom --base-url http://localhost:1234/v1 --model my-model
+
+# Judge with any provider too
+python eval.py judge --predictions ./results-deepseek/predictions.jsonl \
+    --judge-provider deepseek --judge-model deepseek-chat --output-dir ./results-deepseek
+```
+
+Flags (all optional except where noted):
+
+- `--provider` / `--model` (alias `--model-name`), `--base-url` (alias `--model-base-url`),
+  `--api-key` (via `--model-api-key`); an explicit flag always wins over the preset.
+- `--domain terminal,swe` — only these domains; `--limit N` — first N samples (smoke runs).
+- `--workers N` — concurrent requests (default 1).
+- `--resume` — skip samples already written to the output file (a crashed run continues).
+- `--max-retries` (default 3) with exponential `--retry-backoff` (default 2.0 s).
+- Judge equivalents: `--judge-provider`, `--judge-model`, `--judge-base-url`, `--judge-api-key`.
+
+Provider/model notes:
+
+- `max_tokens` is exactly what the endpoint allows: 32768 is right for a local vLLM/SGLang server
+  serving Qwen-AgentWorld, but hosted APIs cap it — pass a smaller `--max-tokens` there.
+- OpenAI reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) reject `temperature` and `max_tokens`
+  on chat completions; the script sends `max_completion_tokens` and omits `temperature` for them.
+- Models that put their answer in `reasoning_content` (DeepSeek, OpenRouter) or `reasoning`
+  (Ollama) with an empty `content` are handled — the fallback text is used as the generation.
+
+### Tests
+
+```bash
+pip install openai pytest
+python -m pytest tests/ -q
+```
+
+The suite is offline: a local stub of the Chat Completions API proves the CLI drives any
+OpenAI-compatible server (presets, request shaping, retries, resume, concurrency, judge scoring).
+
 ### Evaluation Output
 
 The `score` command outputs per-domain and overall results:
