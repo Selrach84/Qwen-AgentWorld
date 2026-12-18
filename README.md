@@ -275,16 +275,32 @@ The judge prompts used for scoring are located in `prompts/{domain}/judge_system
 `eval.py` works with **any OpenAI-compatible endpoint** — a provider preset names the base URL,
 the API-key env var and a default model, so no URLs are needed on the command line:
 
-| `--provider` | base URL | API-key env var | default model |
+| `--provider` | endpoint | credential | default model |
 |---|---|---|---|
 | `vllm` / `sglang` | `http://localhost:8000/v1` | — | `Qwen/Qwen-AgentWorld-35B-A3B` |
 | `ollama` | `http://localhost:11434/v1` | `OLLAMA_API_KEY` | (required) |
+| `ollama-cloud` | `https://ollama.com/v1` | `OLLAMA_API_KEY` | `glm-5.3` |
 | `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | `deepseek-chat` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | (required) |
 | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `gpt-4.1` |
 | `kimi` | `https://api.moonshot.ai/v1` | `KIMI_API_KEY` | (required) |
 | `minimax` | `https://api.minimax.io/v1` | `MINIMAX_API_KEY` | (required) |
+| `claude` | Claude Code CLI (`claude -p`) | `CLAUDE_CODE_OAUTH_TOKEN` | `claude-sonnet-4-6` |
+| `codex` | Codex CLI (`codex exec`) | `~/.codex/auth.json` | `gpt-6-sol` |
 | `custom` | (pass `--base-url`) | `OPENAI_API_KEY` | (required) |
+
+Keys are looked up from the process env first, then `~/.hermes/.env`, then `~/.dsh/.credentials.yaml`
+refs (for `claude`, the ref `ANTHROPIC_API_KEY` holds the subscription OAuth token). Nothing needs to
+be exported when those files carry the credential.
+
+Optional launcher (makes `awb` available on PATH from any directory):
+
+```bash
+ln -sf "$PWD/bin/awb" ~/.local/bin/awb
+awb infer --data-dir ./AgentWorldBench --provider ollama-cloud --model glm-5.3 --limit 3
+```
+
+Examples:
 
 ```bash
 cd eval
@@ -293,16 +309,28 @@ cd eval
 python eval.py infer --data-dir ../AgentWorldBench --provider ollama --model qwen3.5:4b \
     --domain terminal --limit 3 --max-tokens 1024 --output-dir ./results-ollama
 
-# DeepSeek (the API key is read from DEEPSEEK_API_KEY)
-export DEEPSEEK_API_KEY=...
+# GLM 5.3 (or deepseek-v4-pro, kimi-k3, minimax-m3) on the Ollama Cloud plan
+python eval.py infer --data-dir ../AgentWorldBench --provider ollama-cloud --model glm-5.3 \
+    --domain terminal --limit 3 --max-tokens 500 --output-dir ./results-glm53
+
+# DeepSeek API (key from DEEPSEEK_API_KEY or ~/.hermes/.env)
 python eval.py infer --data-dir ../AgentWorldBench --provider deepseek --model deepseek-chat \
     --output-dir ./results-deepseek --workers 4
+
+# Paid Claude subscription through Claude Code (no API credits needed)
+export CLAUDE_CODE_OAUTH_TOKEN=...   # `claude setup-token`; or let providers.py read ~/.dsh
+python eval.py infer --data-dir ../AgentWorldBench --provider claude --model claude-sonnet-4-6 \
+    --domain terminal --limit 3 --output-dir ./results-claude
+
+# Paid ChatGPT (Codex) subscription — uses the CLI's own login
+python eval.py infer --data-dir ../AgentWorldBench --provider codex --model gpt-6-sol \
+    --domain terminal --limit 3 --output-dir ./results-codex
 
 # Any other OpenAI-compatible server
 python eval.py infer --data-dir ../AgentWorldBench \
     --provider custom --base-url http://localhost:1234/v1 --model my-model
 
-# Judge with any provider too
+# Judge with any provider too (HTTP or CLI)
 python eval.py judge --predictions ./results-deepseek/predictions.jsonl \
     --judge-provider deepseek --judge-model deepseek-chat --output-dir ./results-deepseek
 ```
@@ -324,7 +352,17 @@ Provider/model notes:
 - OpenAI reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) reject `temperature` and `max_tokens`
   on chat completions; the script sends `max_completion_tokens` and omits `temperature` for them.
 - Models that put their answer in `reasoning_content` (DeepSeek, OpenRouter) or `reasoning`
-  (Ollama) with an empty `content` are handled — the fallback text is used as the generation.
+  (Ollama, Ollama Cloud `glm-5.3`) with an empty `content` are handled — the fallback text is
+  used as the generation.
+- CLI providers (`claude`, `codex`) ignore `--max-tokens` / `--temperature` (the CLIs have no
+  such flags) and run from a neutral temp cwd with no session persistence. Each job is one
+  process, so prefer `--workers 1` with them; a Claude CLI call that fails transiently (e.g.
+  `OAuth token revoked` / a 429 burst) is retried by the normal retry loop.
+- `claude` needs an interactive login or a token: `claude setup-token` then export
+  `CLAUDE_CODE_OAUTH_TOKEN`; the CLI defaults to a model that needs extra credits, so pass
+  `--model` (e.g. `claude-sonnet-4-6`, `claude-opus-4-6`, `claude-haiku-4-5`).
+- `codex` uses the ChatGPT plan's Codex usage quota; when it is exhausted the CLI prints the
+  reset date and the job is recorded with `infer_error` (no silent failure).
 
 ### Tests
 
@@ -333,8 +371,9 @@ pip install openai pytest
 python -m pytest tests/ -q
 ```
 
-The suite is offline: a local stub of the Chat Completions API proves the CLI drives any
-OpenAI-compatible server (presets, request shaping, retries, resume, concurrency, judge scoring).
+The suite is offline: a local stub of the Chat Completions API plus fake `claude` / `codex`
+binaries prove the CLI drives any OpenAI-compatible server and both subscription CLIs (presets,
+request shaping, retries, resume, concurrency, judge scoring).
 
 ### Evaluation Output
 

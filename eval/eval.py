@@ -2,8 +2,10 @@
 AgentWorldBench Evaluation Script
 
 Standalone evaluation script for AgentWorldBench using the OpenAI-compatible API.
-Works with any OpenAI-compatible endpoint (vLLM, SGLang, Ollama, DeepSeek, OpenRouter,
-OpenAI, Kimi, MiniMax, ...) for both world model inference and LLM judge scoring.
+Works with any OpenAI-compatible endpoint (vLLM, SGLang, Ollama, Ollama Cloud/GLM 5.3,
+DeepSeek, OpenRouter, OpenAI, Kimi, MiniMax, ...) and with paid Claude / ChatGPT
+subscriptions through the `claude` and `codex` CLIs, for both world model inference and
+LLM judge scoring.
 
 Usage:
     # Step 1: Run world model inference (a provider preset, or any OpenAI-compatible URL)
@@ -31,6 +33,10 @@ Usage:
 import argparse
 import json
 import logging
+import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -152,8 +158,95 @@ def extract_text(response: Any) -> str:
     return content or ""
 
 
+def _flatten_messages(messages: List[Dict[str, str]]) -> Tuple[str, str]:
+    """(system, prompt) for the CLI backends, which take one prompt string, not a message list."""
+    system = "\n\n".join(m["content"] for m in messages if m.get("role") == "system")
+    turns = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            continue
+        who = "User" if role == "user" else "Assistant"
+        turns.append(f"{who}: {m.get('content', '')}")
+    return system, "\n\n".join(turns)
+
+
+class ClaudeCliClient:
+    """Paid Claude subscription via the Claude Code CLI (`claude -p`), no API credits needed.
+
+    Implements the same `.complete(model, messages, params)` the HTTP path exposes, so the
+    retry loop and both eval commands stay provider-agnostic.
+    """
+
+    def __init__(self, oauth_token: str, timeout: int = 900):
+        self.oauth_token = oauth_token
+        self.timeout = timeout
+
+    def complete(self, model: str, messages: List[Dict[str, str]], params: Dict[str, Any]) -> str:
+        binary = shutil.which("claude")
+        if not binary:
+            raise RuntimeError("claude CLI not found on PATH")
+        system, prompt = _flatten_messages(messages)
+        cmd = [binary, "-p", "--model", model, "--output-format", "text",
+               "--strict-mcp-config", "--no-session-persistence"]
+        if system:
+            cmd += ["--system-prompt", system]
+        env = os.environ.copy()
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = self.oauth_token
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env,
+                              timeout=self.timeout, cwd=tempfile.gettempdir())
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[-400:]
+            raise RuntimeError(f"claude CLI exit {proc.returncode}: {detail}")
+        return (proc.stdout or "").strip()
+
+
+class CodexCliClient:
+    """Paid ChatGPT (Codex) subscription via the Codex CLI (`codex exec`).
+
+    Auth comes from the CLI's own login (~/.codex/auth.json); the final answer is read from
+    the file `-o` writes, because codex's stdout carries the agent trace and hooks.
+    """
+
+    def __init__(self, timeout: int = 900):
+        self.timeout = timeout
+
+    def complete(self, model: str, messages: List[Dict[str, str]], params: Dict[str, Any]) -> str:
+        binary = shutil.which("codex")
+        if not binary:
+            raise RuntimeError("codex CLI not found on PATH")
+        system, prompt = _flatten_messages(messages)
+        if system:
+            prompt = f"{system}\n\n{prompt}"
+        out_path = tempfile.mktemp(suffix=".codex.txt")
+        cmd = [binary, "exec", "-m", model, "--skip-git-repo-check", "-s", "read-only",
+               "--ephemeral", "-o", out_path, "-"]
+        try:
+            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                                  timeout=self.timeout, cwd=tempfile.gettempdir())
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[-400:]
+                raise RuntimeError(f"codex CLI exit {proc.returncode}: {detail}")
+            try:
+                return Path(out_path).read_text(encoding="utf-8").strip()
+            except OSError:
+                return (proc.stdout or "").strip()
+        finally:
+            if os.path.exists(out_path):
+                os.unlink(out_path)
+
+
+def build_client(prof, base_url: str, api_key: str):
+    """An HTTP OpenAI client, or a CLI-backed client for the subscription providers."""
+    if prof.kind == "claude-cli":
+        return ClaudeCliClient(api_key)
+    if prof.kind == "codex-cli":
+        return CodexCliClient()
+    return OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
+
+
 def chat_completion(
-    client: OpenAI,
+    client: Any,
     model: str,
     messages: List[Dict[str, str]],
     params: Dict[str, Any],
@@ -164,9 +257,11 @@ def chat_completion(
     last_error: Optional[Exception] = None
     for attempt in range(max(1, max_retries)):
         try:
+            if hasattr(client, "complete"):          # CLI-backed subscription provider
+                return client.complete(model, messages, params), None
             response = client.chat.completions.create(model=model, messages=messages, **params)
             return extract_text(response), None
-        except Exception as e:  # network, rate limit, provider 4xx/5xx
+        except Exception as e:  # network, rate limit, provider 4xx/5xx, CLI error
             last_error = e
             if attempt + 1 < max_retries:
                 delay = backoff * (2 ** attempt)
@@ -524,7 +619,7 @@ def main():
         except ProviderError as e:
             parser.error(str(e))
         jobs = load_data(args.data_dir, _parse_domains(args.domain), args.limit)
-        client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
+        client = build_client(prof, base_url, api_key)
         params = request_params(prof, model_name, args.max_tokens, args.temperature)
         out_dir = Path(args.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -544,7 +639,7 @@ def main():
             jobs = [json.loads(line) for line in f if line.strip()]
         if args.limit and args.limit > 0:
             jobs = jobs[:args.limit]
-        client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
+        client = build_client(prof, base_url, api_key)
         params = request_params(prof, judge_model, args.max_tokens, args.temperature)
         out_dir = Path(args.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)

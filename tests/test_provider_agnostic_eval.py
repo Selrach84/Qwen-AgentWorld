@@ -126,8 +126,9 @@ def data_dir(tmp_path: Path) -> Path:
     return d
 
 
-def run_eval(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+def run_eval(*args: str, cwd: Path | None = None, env_extra: dict | None = None) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env.update(env_extra or {})
     return subprocess.run(
         [sys.executable, str(EVAL_DIR / "eval.py"), *args],
         cwd=str(cwd or EVAL_DIR), env=env, capture_output=True, text=True, timeout=120,
@@ -332,3 +333,150 @@ def test_unknown_provider_is_a_clean_cli_error(data_dir, tmp_path):
                  "--model", "m", cwd=tmp_path)
     assert r.returncode == 2
     assert "unknown provider" in r.stderr
+
+
+# ─── ollama-cloud (GLM 5.3) + subscription CLI providers ──────────────────────
+
+def test_ollama_cloud_provider_defaults_to_glm53(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_KEY", "ollama-test-key")
+    base_url, api_key, model, prof = providers.resolve_endpoint("ollama-cloud")
+    assert base_url == "https://ollama.com/v1"
+    assert api_key == "ollama-test-key"
+    assert model == "glm-5.3"
+    assert prof.kind == "http"
+    assert providers.request_params(prof, model, 500, 0.6) == {"max_tokens": 500, "temperature": 0.6}
+
+
+def test_claude_provider_resolves_token_and_kind(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-test")
+    base_url, api_key, model, prof = providers.resolve_endpoint("claude")
+    assert prof.kind == "claude-cli"
+    assert api_key == "sk-ant-oat-test"
+    assert model == "claude-sonnet-4-6"
+    assert providers.request_params(prof, model, 500, 0.6) == {}
+
+
+def test_claude_provider_without_token_raises_with_hint(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(providers, "_HERMES_ENV", tmp_path / "missing.env")
+    monkeypatch.setattr(providers, "_DSH_CREDENTIALS", tmp_path / "missing.yaml")
+    with pytest.raises(providers.ProviderError, match="CLAUDE_CODE_OAUTH_TOKEN"):
+        providers.resolve_endpoint("claude")
+
+
+def test_codex_provider_kind_and_model():
+    _, _, model, prof = providers.resolve_endpoint("codex")
+    assert prof.kind == "codex-cli" and model == "gpt-6-sol"
+    assert providers.request_params(prof, model, 500, 0.6) == {}
+
+
+def test_key_lookup_prefers_env_then_dotenv_then_dsh(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text('export DEMO_API_KEY="from-dotenv"\nOTHER=x\n')
+    dsh = tmp_path / "cred.yaml"
+    dsh.write_text("version: 1\nrefs:\n  DEMO_API_KEY: from-dsh\n  CLAUDE_CODE_OAUTH_TOKEN: from-dsh-ref\nrecords:\n  x:\n    y: z\n")
+    monkeypatch.setattr(providers, "_HERMES_ENV", dotenv)
+    monkeypatch.setattr(providers, "_DSH_CREDENTIALS", dsh)
+    monkeypatch.setenv("DEMO_API_KEY", "from-env")
+    assert providers.lookup_key("DEMO_API_KEY", "ANTHROPIC_API_KEY") == "from-env"
+    monkeypatch.delenv("DEMO_API_KEY")
+    assert providers.lookup_key("DEMO_API_KEY") == "from-dotenv"
+    monkeypatch.setattr(providers, "_HERMES_ENV", tmp_path / "none.env")
+    assert providers.lookup_key("DEMO_API_KEY") == "from-dsh"
+    assert providers.lookup_key("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY") == "from-dsh-ref"
+
+
+def _fake_binary(bindir: Path, name: str, body: str) -> None:
+    p = bindir / name
+    p.write_text("#!/bin/sh\n" + body)
+    p.chmod(0o755)
+
+
+def test_claude_cli_provider_end_to_end(data_dir, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    record = tmp_path / "claude_call"
+    _fake_binary(bindir, "claude", f'''
+printf '%s\\n' "$*" > "{record}.args"
+cat > "{record}.stdin"
+printf '%s\\n' '<predicted_observation>claude cli observation</predicted_observation>'
+''')
+    out = tmp_path / "results"
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
+    r = run_eval("infer", "--data-dir", str(data_dir), "--provider", "claude", "--limit", "1",
+                 "--output-dir", str(out), "--retry-backoff", "0", cwd=tmp_path, env_extra=env)
+    assert r.returncode == 0, r.stderr
+    preds = read_jsonl(out / "predictions.jsonl")
+    assert "claude cli observation" in preds[0]["gen"]
+    args = (tmp_path / "claude_call.args").read_text()
+    assert "--model claude-sonnet-4-6" in args
+    assert "--system-prompt You are a world model." in args
+    stdin = (tmp_path / "claude_call.stdin").read_text()
+    assert "User: ### Turn 1" in stdin
+    assert "You are a world model." not in stdin          # system goes via --system-prompt only
+
+
+def test_codex_cli_provider_end_to_end(data_dir, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    record = tmp_path / "codex_call"
+    _fake_binary(bindir, "codex", f'''
+out=""; prev=""
+for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done
+printf '%s\\n' "$*" > "{record}.args"
+cat > "{record}.stdin"
+printf '%s' '<predicted_observation>codex cli observation</predicted_observation>' > "$out"
+''')
+    out = tmp_path / "results"
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}"}
+    r = run_eval("infer", "--data-dir", str(data_dir), "--provider", "codex", "--limit", "1",
+                 "--output-dir", str(out), "--retry-backoff", "0", cwd=tmp_path, env_extra=env)
+    assert r.returncode == 0, r.stderr
+    preds = read_jsonl(out / "predictions.jsonl")
+    assert "codex cli observation" in preds[0]["gen"]
+    args = (tmp_path / "codex_call.args").read_text()
+    assert args.startswith("exec -m gpt-6-sol")
+    assert "--skip-git-repo-check" in args and "--ephemeral" in args and args.rstrip().endswith("-")
+    stdin = (tmp_path / "codex_call.stdin").read_text()
+    assert "You are a world model." in stdin and "User: ### Turn 1" in stdin
+
+
+def test_cli_provider_failure_is_retried_then_reported(data_dir, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    counter = tmp_path / "attempts"
+    _fake_binary(bindir, "claude", f'''
+echo x >> "{counter}"
+echo "boom from claude" >&2
+exit 3
+''')
+    out = tmp_path / "results"
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
+    r = run_eval("infer", "--data-dir", str(data_dir), "--provider", "claude", "--limit", "1",
+                 "--output-dir", str(out), "--max-retries", "2", "--retry-backoff", "0",
+                 cwd=tmp_path, env_extra=env)
+    assert r.returncode == 0, r.stderr
+    pred = read_jsonl(out / "predictions.jsonl")[0]
+    assert pred["gen"] == "" and "claude CLI exit 3" in pred["infer_error"]
+    assert counter.read_text().count("x") == 2              # retried once
+
+
+def test_claude_cli_judge_flow(data_dir, tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    _fake_binary(bindir, "claude", '''
+printf '%s\\n' '<final_evaluation>{"strengths": ["s"], "weaknesses": ["w"], "scores": {"format": 4, "factuality": 4, "consistency": 4, "realism": 4, "quality": 4}}</final_evaluation>'
+''')
+    out = tmp_path / "results"
+    out.mkdir()
+    with open(out / "predictions.jsonl", "w") as f:
+        f.write(json.dumps(make_sample("terminal", 0) | {"gen": "<predicted_observation>sim</predicted_observation>"}) + "\n")
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
+    r = run_eval("judge", "--predictions", str(out / "predictions.jsonl"), "--judge-provider", "claude",
+                 "--output-dir", str(out), "--retry-backoff", "0", cwd=tmp_path, env_extra=env)
+    assert r.returncode == 0, r.stderr
+    judged = read_jsonl(out / "judged.jsonl")
+    assert judged[0]["failed"] == 0.0 and judged[0]["total_score"] == pytest.approx(4.0)
